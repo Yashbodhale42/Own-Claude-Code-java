@@ -1,22 +1,23 @@
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.openai.client.OpenAIClient;
+import com.openai.client.okhttp.OpenAIOkHttpClient;
+import com.openai.core.JsonValue;
+import com.openai.models.FunctionDefinition;
+import com.openai.models.chat.completions.ChatCompletion;
+import com.openai.models.chat.completions.ChatCompletionAssistantMessageParam;
+import com.openai.models.chat.completions.ChatCompletionCreateParams;
+import com.openai.models.chat.completions.ChatCompletionMessageParam;
+import com.openai.models.chat.completions.ChatCompletionTool;
+import com.openai.models.chat.completions.ChatCompletionToolMessageParam;
+import com.openai.models.chat.completions.ChatCompletionUserMessageParam;
 
-import java.io.IOException;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.LinkedHashMap;
+import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 
 public class Main {
-    private static final ObjectMapper MAPPER = new ObjectMapper();
-
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         if (args.length < 2 || !"-p".equals(args[0])) {
             System.err.println("Usage: program -p <prompt>");
             System.exit(1);
@@ -34,88 +35,99 @@ public class Main {
             throw new RuntimeException("OPENROUTER_API_KEY is not set");
         }
 
-        try {
-            HttpClient client =
-                    HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
+        ObjectMapper mapper = new ObjectMapper();
 
-            Map<String, Object> payload = new LinkedHashMap<>();
-            payload.put("model", "anthropic/claude-haiku-4.5");
-            payload.put("messages", List.of(Map.of("role", "user", "content", prompt)));
-            payload.put(
-                    "tools",
-                    List.of(
-                            Map.of(
-                                    "type",
-                                    "function",
-                                    "function",
-                                    Map.of(
-                                            "name", "Read",
-                                            "description", "Read and return the contents of a file",
-                                            "parameters",
-                                                    Map.of(
-                                                            "type", "object",
-                                                            "properties",
-                                                                    Map.of(
-                                                                            "file_path",
-                                                                            Map.of(
-                                                                                    "type",
-                                                                                            "string",
-                                                                                    "description",
-                                                                                            "The path"
-                                                                                                + " to the"
-                                                                                                + " file"
-                                                                                                + " to read")),
-                                                            "required", List.of("file_path"))))));
+        // Build the Read tool
+        String parametersJson =
+                """
+                {
+                    "type": "object",
+                    "properties": {
+                        "file_path": {
+                            "type": "string",
+                            "description": "The path to the file to read"
+                        }
+                    },
+                    "required": ["file_path"]
+                }
+                """;
 
-            HttpRequest request =
-                    HttpRequest.newBuilder()
-                            .uri(URI.create(baseUrl + "/chat/completions"))
-                            .header("Authorization", "Bearer " + apiKey)
-                            .header("Content-Type", "application/json")
-                            .header("HTTP-Referer", "https://codecrafters.io")
-                            .header("X-Title", "codecrafters-claude-code-java")
-                            .POST(
-                                    HttpRequest.BodyPublishers.ofString(
-                                            MAPPER.writeValueAsString(payload),
-                                            StandardCharsets.UTF_8))
-                            .build();
+        var parametersNode = mapper.readTree(parametersJson);
 
-            HttpResponse<String> response =
-                    client.send(
-                            request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-            if (response.statusCode() / 100 != 2) {
-                throw new RuntimeException(
-                        "OpenRouter request failed: "
-                                + response.statusCode()
-                                + " "
-                                + response.body());
-            }
+        FunctionDefinition readFunction =
+                FunctionDefinition.builder()
+                        .name("Read")
+                        .description("Read and return the contents of a file")
+                        .parameters(JsonValue.from(parametersNode))
+                        .build();
 
-            JsonNode body = MAPPER.readTree(response.body());
-            JsonNode choices = body.path("choices");
-            if (!choices.isArray() || choices.isEmpty()) {
+        var readTool = ChatCompletionTool.builder().function(readFunction).build();
+
+        OpenAIClient client = OpenAIOkHttpClient.builder().apiKey(apiKey).baseUrl(baseUrl).build();
+
+        // Step 1: Initialize messages list with the user prompt
+        List<ChatCompletionMessageParam> messages = new ArrayList<>();
+        messages.add(
+                ChatCompletionMessageParam.ofUser(
+                        ChatCompletionUserMessageParam.builder().content(prompt).build()));
+
+        // Step 2: Agent loop
+        while (true) {
+            System.err.println("Sending request to AI...");
+
+            ChatCompletion response =
+                    client.chat()
+                            .completions()
+                            .create(
+                                    ChatCompletionCreateParams.builder()
+                                            .model("anthropic/claude-haiku-4.5")
+                                            .messages(messages)
+                                            .tools(List.of(readTool))
+                                            .build());
+
+            if (response.choices().isEmpty()) {
                 throw new RuntimeException("no choices in response");
             }
 
-            JsonNode message = choices.get(0).path("message");
-            JsonNode toolCalls = message.path("tool_calls");
-            if (toolCalls.isArray() && !toolCalls.isEmpty()) {
-                JsonNode firstToolCall = toolCalls.get(0);
-                JsonNode function = firstToolCall.path("function");
-                if ("Read".equals(function.path("name").asText(""))) {
-                    JsonNode toolArgs = MAPPER.readTree(function.path("arguments").asText("{}"));
-                    String filePath = toolArgs.path("file_path").asText("");
-                    System.out.print(Files.readString(Path.of(filePath), StandardCharsets.UTF_8));
-                    return;
-                }
+            var choice = response.choices().get(0);
+            var message = choice.message();
+
+            // Step 3: Add assistant's response to messages
+            messages.add(
+                    ChatCompletionMessageParam.ofAssistant(
+                            ChatCompletionAssistantMessageParam.builder()
+                                    .content(message.content().orElse(""))
+                                    .toolCalls(message.toolCalls().orElse(List.of()))
+                                    .build()));
+
+            // Step 5: If no tool calls, print final answer and exit
+            var toolCalls = message.toolCalls();
+            if (toolCalls.isEmpty() || toolCalls.get().isEmpty()) {
+                System.out.print(message.content().orElse(""));
+                break;
             }
 
-            System.out.print(message.path("content").asText(""));
-        } catch (IOException e) {
-            throw new RuntimeException(e);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new RuntimeException(e);
+            // Step 4: Execute each tool call
+            for (var toolCall : toolCalls.get()) {
+                String functionName = toolCall.function().name();
+                System.err.println("Tool called: " + functionName);
+
+                String argumentsJson = toolCall.function().arguments();
+                var argumentsNode = mapper.readTree(argumentsJson);
+                String filePath = argumentsNode.get("file_path").asText();
+                System.err.println("Reading file: " + filePath);
+
+                // Execute the Read tool
+                String fileContents = Files.readString(Paths.get(filePath));
+
+                // Add tool result to messages (NOT to stdout)
+                messages.add(
+                        ChatCompletionMessageParam.ofTool(
+                                ChatCompletionToolMessageParam.builder()
+                                        .toolCallId(toolCall.id())
+                                        .content(fileContents)
+                                        .build()));
+            }
         }
     }
 }
