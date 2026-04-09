@@ -1,3 +1,9 @@
 *.jar
 target/
 .idea/
+codecrafters.yml
+your_program.sh
+readme
+pom.xml
+.codecrafters/
+
