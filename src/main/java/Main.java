@@ -7,6 +7,8 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -95,7 +97,20 @@ public class Main {
                 throw new RuntimeException("no choices in response");
             }
 
-            System.out.print(choices.get(0).path("message").path("content").asText(""));
+            JsonNode message = choices.get(0).path("message");
+            JsonNode toolCalls = message.path("tool_calls");
+            if (toolCalls.isArray() && !toolCalls.isEmpty()) {
+                JsonNode firstToolCall = toolCalls.get(0);
+                JsonNode function = firstToolCall.path("function");
+                if ("Read".equals(function.path("name").asText(""))) {
+                    JsonNode toolArgs = MAPPER.readTree(function.path("arguments").asText("{}"));
+                    String filePath = toolArgs.path("file_path").asText("");
+                    System.out.print(Files.readString(Path.of(filePath), StandardCharsets.UTF_8));
+                    return;
+                }
+            }
+
+            System.out.print(message.path("content").asText(""));
         } catch (IOException e) {
             throw new RuntimeException(e);
         } catch (InterruptedException e) {
