@@ -38,56 +38,80 @@ public class Main {
         ObjectMapper mapper = new ObjectMapper();
 
         // ── Read tool ──────────────────────────────────────────
-        String readParametersJson =
-                """
-                {
-                    "type": "object",
-                    "properties": {
-                        "file_path": {
-                            "type": "string",
-                            "description": "The path to the file to read"
-                        }
-                    },
-                    "required": ["file_path"]
-                }
-                """;
-
         FunctionDefinition readFunction =
                 FunctionDefinition.builder()
                         .name("Read")
                         .description("Read and return the contents of a file")
-                        .parameters(JsonValue.from(mapper.readTree(readParametersJson)))
+                        .parameters(
+                                JsonValue.from(
+                                        mapper.readTree(
+                                                """
+                                                {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "file_path": {
+                                                            "type": "string",
+                                                            "description": "The path to the file to read"
+                                                        }
+                                                    },
+                                                    "required": ["file_path"]
+                                                }
+                                                """)))
                         .build();
 
         var readTool = ChatCompletionTool.builder().function(readFunction).build();
 
         // ── Write tool ─────────────────────────────────────────
-        String writeParametersJson =
-                """
-                {
-                    "type": "object",
-                    "properties": {
-                        "file_path": {
-                            "type": "string",
-                            "description": "The path of the file to write to"
-                        },
-                        "content": {
-                            "type": "string",
-                            "description": "The content to write to the file"
-                        }
-                    },
-                    "required": ["file_path", "content"]
-                }
-                """;
-
         FunctionDefinition writeFunction =
                 FunctionDefinition.builder()
                         .name("Write")
                         .description("Write content to a file")
-                        .parameters(JsonValue.from(mapper.readTree(writeParametersJson)))
+                        .parameters(
+                                JsonValue.from(
+                                        mapper.readTree(
+                                                """
+                                                {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "file_path": {
+                                                            "type": "string",
+                                                            "description": "The path of the file to write to"
+                                                        },
+                                                        "content": {
+                                                            "type": "string",
+                                                            "description": "The content to write to the file"
+                                                        }
+                                                    },
+                                                    "required": ["file_path", "content"]
+                                                }
+                                                """)))
                         .build();
 
         var writeTool = ChatCompletionTool.builder().function(writeFunction).build();
+
+        // ── Bash tool ──────────────────────────────────────────
+        FunctionDefinition bashFunction =
+                FunctionDefinition.builder()
+                        .name("Bash")
+                        .description("Execute a shell command")
+                        .parameters(
+                                JsonValue.from(
+                                        mapper.readTree(
+                                                """
+                                                {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "command": {
+                                                            "type": "string",
+                                                            "description": "The command to execute"
+                                                        }
+                                                    },
+                                                    "required": ["command"]
+                                                }
+                                                """)))
+                        .build();
+
+        var bashTool = ChatCompletionTool.builder().function(bashFunction).build();
 
         // ── Client ─────────────────────────────────────────────
         OpenAIClient client = OpenAIOkHttpClient.builder().apiKey(apiKey).baseUrl(baseUrl).build();
@@ -111,16 +135,15 @@ public class Main {
                                             .messages(messages)
                                             .tools(
                                                     List.of(
-                                                            readTool,
-                                                            writeTool)) // both tools advertised
+                                                            readTool, writeTool,
+                                                            bashTool)) // all 3 tools
                                             .build());
 
             if (response.choices().isEmpty()) {
                 throw new RuntimeException("no choices in response");
             }
 
-            var choice = response.choices().get(0);
-            var message = choice.message();
+            var message = response.choices().get(0).message();
 
             // Add assistant response to history
             messages.add(
@@ -156,6 +179,29 @@ public class Main {
                     System.err.println("Writing file: " + filePath);
                     Files.writeString(Paths.get(filePath), content);
                     toolResult = "File written successfully";
+
+                } else if ("Bash".equals(functionName)) {
+                    String command = argumentsNode.get("command").asText();
+                    System.err.println("Executing command: " + command);
+
+                    // Run the command in a shell
+                    ProcessBuilder pb = new ProcessBuilder("bash", "-c", command);
+                    pb.redirectErrorStream(false); // keep stdout and stderr separate
+                    Process process = pb.start();
+
+                    // Capture stdout
+                    String stdout = new String(process.getInputStream().readAllBytes());
+                    // Capture stderr
+                    String stderr = new String(process.getErrorStream().readAllBytes());
+
+                    process.waitFor(); // wait for command to finish
+
+                    // Combine both into the result
+                    if (!stderr.isEmpty()) {
+                        toolResult = stdout + "\nSTDERR: " + stderr;
+                    } else {
+                        toolResult = stdout.isEmpty() ? "Command executed successfully" : stdout;
+                    }
 
                 } else {
                     toolResult = "Unknown tool: " + functionName;
