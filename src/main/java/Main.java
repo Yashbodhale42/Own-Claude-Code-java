@@ -1,4 +1,4 @@
-import com.fasterxml.jackson.databind.ObjectMapper;
+mport com.fasterxml.jackson.databind.ObjectMapper;
 import com.openai.client.OpenAIClient;
 import com.openai.client.okhttp.OpenAIOkHttpClient;
 import com.openai.core.JsonValue;
@@ -37,8 +37,8 @@ public class Main {
 
         ObjectMapper mapper = new ObjectMapper();
 
-        // Build the Read tool
-        String parametersJson =
+        // ── Read tool ──────────────────────────────────────────
+        String readParametersJson =
                 """
                 {
                     "type": "object",
@@ -52,26 +52,53 @@ public class Main {
                 }
                 """;
 
-        var parametersNode = mapper.readTree(parametersJson);
-
         FunctionDefinition readFunction =
                 FunctionDefinition.builder()
                         .name("Read")
                         .description("Read and return the contents of a file")
-                        .parameters(JsonValue.from(parametersNode))
+                        .parameters(JsonValue.from(mapper.readTree(readParametersJson)))
                         .build();
 
         var readTool = ChatCompletionTool.builder().function(readFunction).build();
 
+        // ── Write tool ─────────────────────────────────────────
+        String writeParametersJson =
+                """
+                {
+                    "type": "object",
+                    "properties": {
+                        "file_path": {
+                            "type": "string",
+                            "description": "The path of the file to write to"
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "The content to write to the file"
+                        }
+                    },
+                    "required": ["file_path", "content"]
+                }
+                """;
+
+        FunctionDefinition writeFunction =
+                FunctionDefinition.builder()
+                        .name("Write")
+                        .description("Write content to a file")
+                        .parameters(JsonValue.from(mapper.readTree(writeParametersJson)))
+                        .build();
+
+        var writeTool = ChatCompletionTool.builder().function(writeFunction).build();
+
+        // ── Client ─────────────────────────────────────────────
         OpenAIClient client = OpenAIOkHttpClient.builder().apiKey(apiKey).baseUrl(baseUrl).build();
 
-        // Step 1: Initialize messages list with the user prompt
+        // ── Initialize messages ────────────────────────────────
         List<ChatCompletionMessageParam> messages = new ArrayList<>();
         messages.add(
                 ChatCompletionMessageParam.ofUser(
                         ChatCompletionUserMessageParam.builder().content(prompt).build()));
 
-        // Step 2: Agent loop
+        // ── Agent loop ─────────────────────────────────────────
         while (true) {
             System.err.println("Sending request to AI...");
 
@@ -82,7 +109,10 @@ public class Main {
                                     ChatCompletionCreateParams.builder()
                                             .model("anthropic/claude-haiku-4.5")
                                             .messages(messages)
-                                            .tools(List.of(readTool))
+                                            .tools(
+                                                    List.of(
+                                                            readTool,
+                                                            writeTool)) // both tools advertised
                                             .build());
 
             if (response.choices().isEmpty()) {
@@ -92,7 +122,7 @@ public class Main {
             var choice = response.choices().get(0);
             var message = choice.message();
 
-            // Step 3: Add assistant's response to messages
+            // Add assistant response to history
             messages.add(
                     ChatCompletionMessageParam.ofAssistant(
                             ChatCompletionAssistantMessageParam.builder()
@@ -100,32 +130,43 @@ public class Main {
                                     .toolCalls(message.toolCalls().orElse(List.of()))
                                     .build()));
 
-            // Step 5: If no tool calls, print final answer and exit
+            // No tool calls = final answer
             var toolCalls = message.toolCalls();
             if (toolCalls.isEmpty() || toolCalls.get().isEmpty()) {
                 System.out.print(message.content().orElse(""));
                 break;
             }
 
-            // Step 4: Execute each tool call
+            // Execute each tool call
             for (var toolCall : toolCalls.get()) {
                 String functionName = toolCall.function().name();
                 System.err.println("Tool called: " + functionName);
 
-                String argumentsJson = toolCall.function().arguments();
-                var argumentsNode = mapper.readTree(argumentsJson);
-                String filePath = argumentsNode.get("file_path").asText();
-                System.err.println("Reading file: " + filePath);
+                var argumentsNode = mapper.readTree(toolCall.function().arguments());
+                String toolResult;
 
-                // Execute the Read tool
-                String fileContents = Files.readString(Paths.get(filePath));
+                if ("Read".equals(functionName)) {
+                    String filePath = argumentsNode.get("file_path").asText();
+                    System.err.println("Reading file: " + filePath);
+                    toolResult = Files.readString(Paths.get(filePath));
 
-                // Add tool result to messages (NOT to stdout)
+                } else if ("Write".equals(functionName)) {
+                    String filePath = argumentsNode.get("file_path").asText();
+                    String content = argumentsNode.get("content").asText();
+                    System.err.println("Writing file: " + filePath);
+                    Files.writeString(Paths.get(filePath), content);
+                    toolResult = "File written successfully";
+
+                } else {
+                    toolResult = "Unknown tool: " + functionName;
+                }
+
+                // Send tool result back to AI
                 messages.add(
                         ChatCompletionMessageParam.ofTool(
                                 ChatCompletionToolMessageParam.builder()
                                         .toolCallId(toolCall.id())
-                                        .content(fileContents)
+                                        .content(toolResult)
                                         .build()));
             }
         }
